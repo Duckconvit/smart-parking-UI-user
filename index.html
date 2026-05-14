@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Smart Parking Dashboard</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@400;600;700;900&family=JetBrains+Mono:wght@300;400;500;700&family=Inter:wght@300;400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@latest/tabler-icons.min.css"/>
+  <link rel="stylesheet" href="style.css"/>
+</head>
+<body>
+
+<div class="scanline"></div>
+<div class="grid-overlay"></div>
+
+<header>
+  <div class="header-left">
+    <div class="logo-mark">
+      <i class="ti ti-parking"></i>
+    </div>
+    <div class="header-titles">
+      <h1>SMART PARKING</h1>
+      <div class="device-id">
+        <span class="blink-dot"></span>
+        esp32_parking_01
+      </div>
+    </div>
+  </div>
+  <div class="header-right">
+    <div class="sys-time" id="sysTime">--:--:--</div>
+  </div>
+</header>
+
+<div class="layout">
+
+  <div class="left">
+    <div class="sensor-grid" id="sensors"></div>
+    <div class="slots-section">
+      <div class="section-label">
+        <span class="label-line"></span>
+        PARKING SLOTS
+        <span class="label-line"></span>
+      </div>
+      <div class="slot-grid" id="slots"></div>
+    </div>
+    <div class="status-bar" id="statusBar"></div>
+  </div>
+
+  <div class="right">
+    <div class="renew-panel" id="renewPanel"></div>
+  </div>
+
+</div>
+
+<div id="modalRoot"></div>
+
+<script>
+
+// =======================================================
+// ⚙️ CONFIG
+// =======================================================
+
+const FIREBASE =
+"https://smart-parking-doan1-default-rtdb.asia-southeast1.firebasedatabase.app";
+
+const STATE_PATH =
+"/parking/devices/esp32_parking_01/state";
+
+const BANK_ID = "MB";
+const ACCOUNT_NO = "0795626930";
+const ACCOUNT_NAME = "HOANG ANH DUC";
+
+const AMOUNT = 2000;
+
+const CARDS = {
+  "001": { uid: "13C85114", name: "Thẻ xanh" },
+  "002": { uid: "13854C28", name: "Thẻ trắng" }
+};
+
+// =======================================================
+
+let fbState = null;
+let selectedCode = "";
+let qrActive = false;
+let qrUID = "";
+let payOk = false;
+let payPollTimer = null;
+
+// =======================================================
+
+// Clock
+setInterval(() => {
+  const now = new Date();
+  const t = [
+    String(now.getHours()).padStart(2,'0'),
+    String(now.getMinutes()).padStart(2,'0'),
+    String(now.getSeconds()).padStart(2,'0')
+  ].join(':');
+  const el = document.getElementById('sysTime');
+  if (el) el.textContent = t;
+}, 1000);
+
+// =======================================================
+
+function fmtDur(sec) {
+  if (!sec || sec <= 0) return null;
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2,'0')}m`;
+  if (m > 0) return `${m}m ${String(s).padStart(2,'0')}s`;
+  return `${s}s`;
+}
+
+// =======================================================
+
+function renderSensors() {
+  const sensors = fbState?.sensors || {};
+  const tempC  = sensors.tempC != null ? Number(sensors.tempC).toFixed(1) : null;
+  const hum    = sensors.hum   != null ? sensors.hum : null;
+  const gas    = sensors.gas   != null ? sensors.gas : null;
+
+  const items = [
+    { icon: 'ti-temperature', label: 'NHIỆT ĐỘ', val: tempC ? `${tempC}°C` : '—', unit: tempC ? '°C' : '', raw: tempC, accent: 'accent-amber' },
+    { icon: 'ti-droplet', label: 'ĐỘ ẨM', val: hum ? `${hum}%` : '—', unit: hum ? '%' : '', raw: hum, accent: 'accent-cyan' },
+    { icon: 'ti-flame', label: 'KHÍ GAS', val: gas ?? '—', unit: '', raw: gas, accent: 'accent-red' },
+  ];
+
+  document.getElementById("sensors").innerHTML = items.map(item => `
+    <div class="sensor-box ${item.accent}">
+      <div class="sensor-icon"><i class="ti ${item.icon}"></i></div>
+      <div class="sensor-label">${item.label}</div>
+      <div class="sensor-val">${item.val}</div>
+      <div class="sensor-bar-track">
+        <div class="sensor-bar-fill" style="width:${item.raw ? Math.min(100, Number(item.raw)) : 0}%"></div>
+      </div>
+    </div>
+  `).join('');
+}
+
+// =======================================================
+
+function renderSlots() {
+  const slots = fbState?.parking?.slots || {};
+
+  const html = [1,2,3,4].map(i => {
+    const s   = slots[`s${i}`] || {};
+    const occ = s.occupied || false;
+    const dur = fmtDur(s.durationSec || 0);
+
+    return `
+      <div class="slot-card ${occ ? 'slot-occ' : 'slot-free'}">
+        <div class="slot-num">S${i}</div>
+        <div class="slot-icon-wrap">
+          <div class="slot-car-icon">
+            <i class="ti ${occ ? 'ti-car' : 'ti-parking'}"></i>
+          </div>
+        </div>
+        <div class="slot-status">${occ ? 'CÓ XE' : 'TRỐNG'}</div>
+        ${occ
+          ? `<div class="slot-dur">${dur || '—'}</div>`
+          : `<div class="slot-dur free-label">SẴN SÀNG</div>`
+        }
+        <div class="slot-glow"></div>
+      </div>
+    `;
+  }).join('');
+
+  document.getElementById("slots").innerHTML = html;
+}
+
+// =======================================================
+
+function renderStatus() {
+  const online = fbState?.online || false;
+  document.getElementById("statusBar").innerHTML = `
+    <div class="status-pill ${online ? 'status-on' : 'status-off'}">
+      <span class="status-dot"></span>
+      <span>${online ? 'ESP32 ONLINE' : 'ESP32 OFFLINE'}</span>
+    </div>
+    <div class="status-extra">SYSTEM NOMINAL · v2.0</div>
+  `;
+}
+
+// =======================================================
+
+function renderRenew() {
+  const card = CARDS[selectedCode];
+
+  document.getElementById("renewPanel").innerHTML = `
+    <div class="rp-header">
+      <div class="rp-icon"><i class="ti ti-credit-card"></i></div>
+      <div>
+        <div class="rp-title">GIA HẠN THẺ</div>
+        <div class="rp-sub">RFID Card Renewal</div>
+      </div>
+    </div>
+
+    <div class="rp-divider"></div>
+
+    <div class="rp-label">CHỌN MÃ THẺ</div>
+
+    <div class="code-btns">
+      <button class="code-btn ${selectedCode === '001' ? 'active' : ''}" onclick="selectCard('001')">
+        <span class="btn-num">001</span>
+        <span class="btn-name">Thẻ xanh</span>
+      </button>
+      <button class="code-btn ${selectedCode === '002' ? 'active' : ''}" onclick="selectCard('002')">
+        <span class="btn-num">002</span>
+        <span class="btn-name">Thẻ trắng</span>
+      </button>
+    </div>
+
+    <div class="card-info-box ${card ? 'has-card' : ''}">
+      ${card
+        ? `<i class="ti ti-wifi"></i> <span>${card.name}</span> <code>${card.uid}</code>`
+        : `<i class="ti ti-credit-card-off"></i> <span>Chưa chọn thẻ</span>`
+      }
+    </div>
+
+    <div class="amount-display">
+      <span class="amount-label">SỐ TIỀN</span>
+      <span class="amount-val">${AMOUNT.toLocaleString()}₫</span>
+    </div>
+
+    <button class="confirm-btn ${selectedCode ? 'ready' : 'disabled'}" onclick="${selectedCode ? 'showQR()' : 'void(0)'}">
+      <i class="ti ti-qrcode"></i>
+      THANH TOÁN QR
+    </button>
+  `;
+}
+
+// =======================================================
+
+function renderQR() {
+  const modal = document.getElementById("modalRoot");
+  if (!qrActive) { modal.innerHTML = ""; return; }
+
+  const addInfo = `GIAHANTHE${qrUID}`;
+  const qrUrl =
+    `https://img.vietqr.io/image/${BANK_ID}-${ACCOUNT_NO}-compact2.png` +
+    `?amount=${AMOUNT}&addInfo=${addInfo}` +
+    `&accountName=${encodeURIComponent(ACCOUNT_NAME)}`;
+
+  modal.innerHTML = `
+    <div class="modal-overlay">
+      <div class="modal">
+        <button class="modal-close" onclick="cancelQR()">
+          <i class="ti ti-x"></i>
+        </button>
+
+        ${payOk ? `
+          <div class="success-box">
+            <div class="success-ring">
+              <i class="ti ti-check"></i>
+            </div>
+            <div class="success-msg">THANH TOÁN THÀNH CÔNG</div>
+            <div class="success-sub">Thẻ đã được gia hạn · Đóng sau 30s</div>
+          </div>
+        ` : `
+          <div class="qr-box">
+            <div class="qr-header">
+              <i class="ti ti-qrcode"></i> QUÉT QR THANH TOÁN
+            </div>
+            <div class="qr-img-wrap">
+              <img src="${qrUrl}" alt="QR"/>
+              <div class="qr-corner tl"></div>
+              <div class="qr-corner tr"></div>
+              <div class="qr-corner bl"></div>
+              <div class="qr-corner br"></div>
+            </div>
+            <div class="qr-ref">${addInfo}</div>
+            <div class="qr-amount">${AMOUNT.toLocaleString()}₫</div>
+            <div class="qr-waiting">
+              <span class="wait-dot"></span>
+              Đang chờ xác nhận thanh toán...
+            </div>
+          </div>
+        `}
+      </div>
+    </div>
+  `;
+}
+
+// =======================================================
+
+function render() {
+  renderSensors();
+  renderSlots();
+  renderStatus();
+  renderRenew();
+  renderQR();
+}
+
+function selectCard(code) {
+  if (qrActive) return;
+  selectedCode = selectedCode === code ? "" : code;
+  render();
+}
+
+async function showQR() {
+  if (!selectedCode || qrActive) return;
+  qrUID = CARDS[selectedCode].uid;
+  await fetch(`${FIREBASE}/parking/payments/${qrUID}/latest.json`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: "null"
+  });
+  qrActive = true;
+  payOk = false;
+  render();
+  startPaymentPoll();
+}
+
+function cancelQR() {
+  clearInterval(payPollTimer);
+  qrActive = false;
+  qrUID = "";
+  payOk = false;
+  selectedCode = "";
+  render();
+}
+
+function startPaymentPoll() {
+  clearInterval(payPollTimer);
+  payPollTimer = setInterval(async () => {
+    if (!qrActive || payOk) { clearInterval(payPollTimer); return; }
+    try {
+      const r = await fetch(`${FIREBASE}/parking/payments/${qrUID}/latest.json`);
+      const d = await r.json();
+      if (d && d.status === "success") {
+        payOk = true;
+        render();
+        clearInterval(payPollTimer);
+        setTimeout(cancelQR, 30000);
+      }
+    } catch(e) {}
+  }, 3000);
+}
+
+async function fetchState() {
+  try {
+    const r = await fetch(`${FIREBASE}${STATE_PATH}.json`);
+    const d = await r.json();
+    if (d) { fbState = d; render(); }
+  } catch(e) { render(); }
+}
+
+render();
+fetchState();
+setInterval(fetchState, 3000);
+
+</script>
+</body>
+</html>
